@@ -74,14 +74,12 @@ class Settings:
     speed_limit: float = _defaults['speed_limit']
     deadband: float = _defaults['deadband']
     period: float = _defaults['period']
-    max_sample_age: float = _defaults['max_sample_age']
     timeout: float = _defaults['timeout']
-    progress_timeout: float = _defaults['progress_timeout']
     settle_samples: int = _defaults['settle_samples']
 
     def __post_init__(self):
         values = (self.kp, self.max_speed, self.speed_limit, self.deadband,
-                  self.period, self.max_sample_age, self.timeout, self.progress_timeout)
+                  self.period, self.timeout)
         if not all(math.isfinite(v) and v > 0 for v in values):
             raise ValueError("Controller settings must be finite and positive")
         if not self.max_speed <= self.speed_limit <= 3:
@@ -142,8 +140,7 @@ class Controller:
         self.positive_directions = tuple(positive_directions)
         self._previous = None
         self._action = [0.0, 0.0]
-        self._progress = [None, None]
-        self._interval_motion = [False, False]  # Commanded motion since the last accepted sample.
+        self._direction_origin = [None, None]
 
     def read(self) -> State:
         """Read and check estimated joint offsets; sends getters only."""
@@ -151,35 +148,18 @@ class Controller:
         h, d, status = self.mount.joint_sample()
         end = monotonic()
         s = self.settings
-        if end - start > s.max_sample_age:
-            raise ControlError("Position transaction exceeded max_sample_age")
         require_status(status)
         old = self._previous
         angles = self.reference.offsets(h, d, old.angles if old else (0, 0))
-        if old:
-            # Reject discontinuities, wrong-axis motion and gross overspeed.
-            allowance = s.max_speed * (end - old.started_at) * 1.1 + s.deadband
-            for axis, (new, previous) in enumerate(zip(angles, old.angles)):
-                bound = allowance if self._interval_motion[axis] else s.deadband
-                if abs(new - previous) > bound:
-                    raise ControlError(f"Unexpected axis displacement or coordinate discontinuity: axis={axis}, "
-                                       f"previous={previous:.6f}, measured={new:.6f}, bound={bound:.6f}, "
-                                       f"interval_motion={self._interval_motion[axis]}, command={self._action[axis]:.6f}, "
-                                       f"elapsed={end-old.started_at:.6f}, status={status}")
         for axis, velocity in enumerate(self._action):
-            if not velocity or self._progress[axis] is None:
+            if not velocity or self._direction_origin[axis] is None:
                 continue
-            direction_origin, origin, since = self._progress[axis]
-            progress = (angles[axis] - direction_origin) * (1 if velocity > 0 else -1)
+            progress = (angles[axis] - self._direction_origin[axis]) * (1 if velocity > 0 else -1)
             if progress < -s.deadband:
                 raise ControlError("Motion opposes the calibrated command direction")
-            if abs(angles[axis] - origin) >= s.deadband:
-                self._progress[axis] = (angles[axis], angles[axis], end)
-            elif end - since > s.progress_timeout:
-                raise ControlError("No measurable progress; feedback or motion may have stalled")
+            if progress >= s.deadband: self._direction_origin[axis] = angles[axis]
         state = State(*angles, start, end, status)
         self._previous = state
-        self._interval_motion = [bool(v) for v in self._action]
         return state
 
     def _drive(self, action, permit=lambda: True):
@@ -195,13 +175,11 @@ class Controller:
                 if not permit():  # Stop/other-axis I/O may outlive the target or lease.
                     return False
                 if not previous or previous * velocity <= 0:
-                    origin, since = self._progress[axis][1:] if self._progress[axis] else (self._previous.angles[axis], monotonic())
-                    self._progress[axis] = (self._previous.angles[axis], origin, since)
-                self._interval_motion[axis] = True  # Preserve even if dispatch fails or restart is cancelled later.
+                    self._direction_origin[axis] = self._previous.angles[axis]
                 self.mount.jog(self._direction(axis, velocity), speed_degrees_s=abs(velocity))
                 self._action[axis] = velocity
             else:
-                self._progress[axis] = None
+                self._direction_origin[axis] = None
         return True
 
     def _direction(self, axis, velocity):
@@ -220,17 +198,13 @@ class Controller:
         except Exception as exc:
             raise ControlError("Stop transmission failed; use the physical E-stop") from exc
         finally:
-            self._action, self._progress = [0.0, 0.0], [None, None]
+            self._action, self._direction_origin = [0.0, 0.0], [None, None]
 
     def _step(self, target, state, permit=lambda: True):
         s = self.settings
-        def fresh_permit():
-            if monotonic() - state.started_at > s.max_sample_age:
-                raise ControlError("State became stale")
-            return permit()
         error = tuple(t - p for t, p in zip(target, state.angles))
         velocities = tuple(0 if abs(e) <= s.deadband else max(-s.max_speed, min(s.max_speed, s.kp * e)) for e in error)
-        return self._drive(velocities, fresh_permit) and not any(velocities) and "N" in state.status
+        return self._drive(velocities, permit) and not any(velocities) and "N" in state.status
 
     def run_pointing(self, frame, *, azimuth, elevation, on_sample=None, cancel=None):
         """Reach a fixed-root az/el target with concurrent joint control."""
@@ -246,7 +220,7 @@ class Controller:
         target, s = self.settings.validate_target(ra_degrees, dec_degrees), self.settings
         with self.mount._lock:
             self._previous = None
-            self._action, self._progress = [0.0, 0.0], [None, None]
+            self._action, self._direction_origin = [0.0, 0.0], [None, None]
             deadline, tick, settled = monotonic() + s.timeout, monotonic(), 0
             first = True
             def permit():
@@ -273,7 +247,7 @@ class Controller:
 
 @dataclass(frozen=True)
 class Target:
-    angles: tuple[float, float]
+    angles: tuple[float, float] | None
     issued_at: float
     sequence: int
 
@@ -308,12 +282,16 @@ class Worker:
 
     arm supplies a fresh target; set_target refreshes it. Stop/fault require re-arm.
     Caller owns Mount lifetime and must not access Mount/Controller until close.
+    An optional absolute stop_at deadline uses the local monotonic clock.
+    Publications at or after that deadline return None.
     """
 
-    def __init__(self, controller: Controller, *, heartbeat: float = _defaults['heartbeat']):
+    def __init__(self, controller: Controller, *, heartbeat: float = _defaults['heartbeat'],
+                 stop_at: float = math.inf):
         if not math.isfinite(heartbeat) or heartbeat <= 0:
             raise ValueError("heartbeat must be finite and positive")
         self.controller, self.heartbeat = controller, heartbeat
+        self._stop_at = stop_at
         self._lock, self._wake = Lock(), Event()
         self._thread, self._sequence = None, 0
         self._snapshot = Snapshot()
@@ -337,10 +315,13 @@ class Worker:
         with self._lock:
             return self._snapshot
 
-    def _publish(self, ra_degrees, dec_degrees, issued_at, arm):
-        angles = self.controller.settings.validate_target(ra_degrees, dec_degrees)
+    def _publish(self, angles, issued_at, arm):
+        if angles is not None:
+            angles = self.controller.settings.validate_target(*angles)
         with self._lock:
             now, current = monotonic(), self._snapshot
+            if now >= self._stop_at:
+                return None
             stamp = now if issued_at is None else issued_at
             if not math.isfinite(stamp) or not 0 <= now - stamp < self.heartbeat:
                 raise ValueError("Target timestamp must be fresh local monotonic time")
@@ -361,11 +342,19 @@ class Worker:
 
     def arm(self, *, ra_degrees, dec_degrees, issued_at=None):
         """Explicit re-arm with a fresh target; stationary preflight runs on worker."""
-        return self._publish(ra_degrees, dec_degrees, issued_at, True)
+        return self._publish((ra_degrees, dec_degrees), issued_at, True)
 
     def set_target(self, *, ra_degrees, dec_degrees, issued_at=None):
         """Replace target/heartbeat without I/O; use local monotonic generation time."""
-        return self._publish(ra_degrees, dec_degrees, issued_at, False)
+        return self._publish((ra_degrees, dec_degrees), issued_at, False)
+
+    def arm_hold(self):
+        """Arm from stationary with both axes stopped."""
+        return self._publish(None, None, True)
+
+    def hold(self, *, issued_at=None):
+        """Stop both axes while keeping the scheduled controller armed."""
+        return self._publish(None, issued_at, False)
 
     def stop(self):
         """Request stop, clear target, latch inactive. Not a physical E-stop."""
@@ -376,11 +365,11 @@ class Worker:
 
     def arm_pointing(self, frame, *, azimuth, elevation, issued_at=None):
         """Arm using fixed-root az/el degrees and an explicitly configured frame."""
-        return self._publish(*frame.inverse(azimuth, elevation), issued_at, True)
+        return self._publish(frame.inverse(azimuth, elevation), issued_at, True)
 
     def set_pointing(self, frame, *, azimuth, elevation, issued_at=None):
         """Replace latest az/el target and heartbeat; no serial I/O or queue."""
-        return self._publish(*frame.inverse(azimuth, elevation), issued_at, False)
+        return self._publish(frame.inverse(azimuth, elevation), issued_at, False)
 
     def close(self, timeout=3):
         with self._lock:
@@ -419,12 +408,13 @@ class Worker:
             current = self._snapshot
             if current.mode != Lifecycle.ARMED or current.target is not target:
                 return False
-            if monotonic() - target.issued_at >= self.heartbeat:
+            now = monotonic()
+            if now >= self._stop_at:
+                return False
+            if now - target.issued_at >= self.heartbeat:
                 raise ControlError("Heartbeat expired")
-            if monotonic() >= deadline:
+            if now >= deadline:
                 raise ControlError("Continuous motion timed out")
-            if monotonic() - state.started_at > self.controller.settings.max_sample_age:
-                raise ControlError("State became stale")
             self._snapshot = replace(current, applied=target)
             return True
 
@@ -433,7 +423,7 @@ class Worker:
         settled, deadline, last_angles, tick = 0, 0, None, monotonic()
         with c.mount._lock:
             try:
-                while self.snapshot.mode not in (Lifecycle.CLOSING, Lifecycle.CLOSED):
+                while monotonic() < self._stop_at and self.snapshot.mode not in (Lifecycle.CLOSING, Lifecycle.CLOSED):
                     self._wake.clear()
                     try:
                         if self.snapshot.mode == Lifecycle.STOPPING:
@@ -453,7 +443,9 @@ class Worker:
                             target = current.target
                             if target.angles != last_angles:
                                 settled = 0
-                            reached = c._step(target.angles, state, lambda: self._commit(target, state, deadline))
+                            # A hold commands zero rates using the same fresh feedback as the controller.
+                            angles = state.angles if target.angles is None else target.angles
+                            reached = c._step(angles, state, lambda: self._commit(target, state, deadline))
                             settled = settled + 1 if reached else 0
                             with self._lock:
                                 if self._snapshot.mode == Lifecycle.ARMED and self._snapshot.target is target:
@@ -468,7 +460,7 @@ class Worker:
                     tick += s.period
                     if tick <= monotonic():
                         tick = monotonic() + s.period
-                    self._wake.wait(max(0, tick - monotonic()))
+                    self._wake.wait(max(0, min(tick, self._stop_at) - monotonic()))
             finally:
                 with self._lock:
                     self._snapshot = replace(self._snapshot, mode=Lifecycle.CLOSING)

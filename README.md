@@ -42,7 +42,7 @@ Edit `config.json` for installation defaults: `port`, `baseline`, `polarity`,
 relative file paths resolve against the config directory, not the working directory.
 All tools use these defaults where relevant, including every `motion_tests.py`
 subcommand. Explicit CLI overrides take precedence. `zero_mount.py` uses the port
-but creates a baseline rather than reading one, and does not update the config.
+to record a new baseline and select it in `config.json`.
 Changes take effect on the next script run; missing/invalid settings fail rather
 than silently falling back to historical defaults.
 Controller settings have one shared source: this repository's `motion-settings.json`,
@@ -63,13 +63,13 @@ To capture a replacement baseline, first physically restore the agreed zero pose
 .venv/bin/python zero_mount.py baseline-new.json
 ```
 
-This performs only getters and saves three stationary, tracking-off samples. It
-refuses an existing output file and does not home, sync, move, change motor signs,
-or replace the default baseline. The script cannot verify physical pose or the
+This performs only mount getters and saves three stationary, tracking-off samples. It
+refuses an existing output file and selects the new zero after a successful capture.
+The script cannot verify physical pose or the
 mechanical branch/sign calibration. A power cycle can invalidate the reference;
 capturing an arbitrary orientation does not recalibrate the FRD geometry.
-Explicitly select the new reference on subsequent commands with
-`point.py --baseline baseline-new.json ...`. Capture does not resolve the reported
+To select a baseline for a single command, pass `point.py --baseline baseline-new.json ...`.
+Capture does not resolve the reported
 return timeout or validate the displacement-guard fix; it is not permission to
 resume the spiral.
 
@@ -249,7 +249,7 @@ may lag; this is not a guarantee of a smooth path or a hard measured cone bound.
 Individual-axis directions have been observed; combined trajectory tracking has
 not yet been validated on hardware. Keep the E-stop ready. The saved baseline
 must still be valid, and the approach from the current pose must be unobstructed.
-Existing freshness, progress and stop checks remain unchanged; the
+Existing device-status and stop checks remain active; the
 continuous-motion timeout covers the requested duration plus two arrival timeouts.
 
 These calls **physically move the mount or change tracking**; they are examples,
@@ -295,14 +295,14 @@ the configured FRD kinematics to convert root az/el to these joint targets;
 
 - Shared defaults: gain 0.5/s, speed cap 1°/s, requested sampling 10 Hz, deadband 0.01°.
 - No software excursion boundary or stopping margin. Finite joint targets are
-  accepted; az/el IK still selects only the front-facing, nonsingular branch.
+  accepted; az/el IK covers front, rear, sideways and vertical directions.
 - Reads combined firmware equatorial coordinates bracketed by sidereal time;
   reconstructs the nearest continuous mechanical branch relative to the baseline.
 - Computes a capped P velocity for each joint on every tick. Stops/restarts only
   axes whose commanded velocity changes; unchanged axes continue. No go-to,
   homing, synchronization, or tracking setters. Arrival requires both joints.
-- Requires EQ mode, tracking off, and a stationary start. Rejects stale reads,
-  unexpected displacement, reversed motion, stalled progress, and reported faults.
+- Requires EQ mode, tracking off, and a stationary start. Rejects reversed motion and reported faults. Position age, inferred displacement,
+  and lack of progress do not independently abort motion.
   Displacement bounds account for commanded motion anywhere since the previous
   accepted sample, including motion before a stop/cancelled restart. After that
   interval is consumed, idle axes return to the deadband-sized bound. Stops do
@@ -399,9 +399,14 @@ for either reversed relationship. These required parameters are distinct from
 the measured west/south command polarity. The physical FRD signs have not been
 independently established; do not treat this example as that calibration.
 
-The inverse is analytic and unique on the configured local branch (each joint
-limited to less than 90°). Unreachable az/el targets and invalid inputs raise
-`ValueError`; no numerical solver, queued trajectory, or firmware go-to is used.
+The inverse is analytic and returns a canonical solution: signed pitch in
+[-180°, 180°], yaw in [-90°, 90°]. Rear-facing and boundary directions are accepted;
+at exactly sideways pointing the unconstrained pitch is set to zero. Invalid
+inputs (nonfinite angles or elevation outside [-90°, 90°]) raise `ValueError`.
+This is not nearest-joint branch selection or multi-turn planning. Branch crossings
+can cause large joint changes, and sweep azimuth normalization can select the long
+angular route across ±180°. Full-sphere IK does not establish collision clearance
+or safe continuous motion through singularities. No hardware test is implied.
 The former ±22.5° geometric cap and controller stopping margin are removed.
 
 Nominal (+1,+1) mapping of the saved manual captures, in degrees:
@@ -480,10 +485,9 @@ do not call it or access the Mount/Controller while its Worker is running.
 - Arrival stops motion after the usual stationary settling checks, but the worker
   remains armed and monitors for drift/new targets. Keep publishing even an
   unchanged target to maintain the heartbeat.
-- Updates do not reset progress monitoring. The existing 300-second timeout bounds
-  continuous movement without settled arrival, even with changing targets; settled
-  arrival renews that timer. Axis/sign changes reset only the direction-check
-  origin, not the no-progress clock; measured joint displacement renews that clock.
+- Target updates do not reset the overall movement timeout; settled arrival renews
+  it. Axis/sign changes reset the direction-check origin. There is no separate
+  no-progress or feedback-age watchdog; heartbeat verifies target freshness only.
 - Context exit requests stop and joins the worker before the caller closes Mount.
   `close(timeout=3)` raises if it cannot join in time or final stop transmission
   fails. Shutdown is best effort, not a guarantee against process/USB failures.
@@ -498,7 +502,7 @@ separate armed/active/pending-stop flags. `snapshot.armed` is derived from mode.
 | `new` | `start()` / context entry | `disarmed`; begin monitoring, no motion |
 | `disarmed` or `fault` | `arm(fresh_target)` | `arming`; stationary preflight required |
 | `arming` | Valid stationary feedback | `armed`; clear prior fault, execute latest target |
-| `arming` or `armed` | `set_target(fresh_target)` | Replace mailbox, preserve lifecycle and progress timer |
+| `arming` or `armed` | `set_target(fresh_target)` | Replace mailbox, preserve lifecycle and overall timeout |
 | `armed` | Settled arrival | Remain `armed`; stop motors, keep monitoring/heartbeat |
 | Any running mode | `stop()` | `stopping`; clear target, reject arm/update until stop processed |
 | `stopping` | Stop transmission succeeds | `disarmed`, or `fault` if a fault was already latched |
@@ -528,7 +532,7 @@ the earlier physical tests validated the shared blocking P loop, not this new
 mailbox/heartbeat lifecycle. No hardware was accessed during this refactor.
 Transition tests deliberately pause reads, control steps, and stop writes to
 exercise replacement, expiry, stop, and shutdown interleavings. They also cover
-fault monitoring/re-arm, no-progress across reversals, missed ticks, and failed
+fault monitoring/re-arm, overall timeout across reversals, missed ticks, and failed
 stop transmission. These tests cover those cases, not every possible scheduling
 interleaving or physical/transport failure.
 
@@ -542,7 +546,7 @@ Tests use a pseudo-terminal mount emulator, including failure responses, timeout
 coordinate validation, and concurrent command framing. Tests never open the
 physical mount.
 Controller tests additionally exercise the +5/0/-5/0 joint sequence, branch
-crossings, bounded speed, invalid targets, stale feedback, reversed motion,
+crossings, bounded speed, invalid targets, delayed feedback, reversed motion,
 stalls, cancellation, and exception cleanup. No physical hardware was accessed
 by the offline test suite. Separate supervised commissioning verified the blocking
 joint controller, including a return to baseline with a 3°/s cap. The streaming
@@ -552,3 +556,9 @@ the firmware getter is `:GV#` (corrected from `:GVN#`).
 
 Protocol references: [INDI ZWO driver](https://github.com/indilib/indi/blob/master/drivers/telescope/lx200am5.cpp)
 and [LX200 command implementation](https://github.com/indilib/indi/blob/master/drivers/telescope/lx200driver.cpp).
+
+The controller does not reject position feedback based on an inferred displacement
+or measured-speed threshold, and has no post-stop grace timer. Commanded speed
+limits, device-status checks, direction checks, target heartbeat, and overall
+motion timeouts remain active. The no-progress and stale-feedback checks and their
+`progress_timeout`/`max_sample_age` settings and CLI options have been removed.

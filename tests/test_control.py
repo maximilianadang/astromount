@@ -116,7 +116,7 @@ class ControlTests(unittest.TestCase):
         c._drive((0, 0))
         self.assertEqual(self.plant.commands, [])
 
-    def test_partner_progress_does_not_hide_one_stalled_axis(self):
+    def test_stalled_axis_runs_until_overall_timeout(self):
         for stuck_axis in (0, 1):
             with self.subTest(axis=stuck_axis):
                 plant = Plant(self.clock)
@@ -127,26 +127,33 @@ class ControlTests(unittest.TestCase):
                     plant.q[stuck_axis] = old
                 plant.integrate = stalled
                 c = Controller(plant, Reference(-90, 90), positive_directions=('west', 'north'),
-                               settings=replace(Settings(), progress_timeout=.6))
-                with self.assertRaisesRegex(ControlError, 'No measurable progress'):
+                               settings=replace(Settings(), timeout=.6))
+                with self.assertRaisesRegex(ControlError, 'timed out'):
                     c.run(ra_degrees=1, dec_degrees=1)
                 self.assertGreater(abs(plant.q[1-stuck_axis]), .02)
                 self.assertFalse(any(plant.velocity))
 
-    def test_cancel_or_stale_state_between_axis_starts_stops_both(self):
-        for stale in (False, True):
-            with self.subTest(stale=stale):
-                cancel = Event()
-                original = self.plant.jog
-                def first_axis(*args, **kwargs):
-                    original(*args, **kwargs)
-                    self.clock.sleep(.3) if stale else cancel.set()
-                self.plant.commands.clear()
-                with patch.object(self.plant, 'jog', first_axis):
-                    with self.assertRaisesRegex(ControlError, 'stale' if stale else 'Cancelled'):
-                        self.controller.run(ra_degrees=1, dec_degrees=1, cancel=cancel)
-                self.assertEqual([x[0] for x in self.plant.commands if x[0] != 'stop'], ['west'])
-                self.assertFalse(any(self.plant.velocity))
+    def test_cancellation_between_axis_starts_stops_both(self):
+        cancel = Event()
+        original = self.plant.jog
+        def first_axis(*args, **kwargs):
+            original(*args, **kwargs)
+            cancel.set()
+        with patch.object(self.plant, 'jog', first_axis), self.assertRaisesRegex(ControlError, 'Cancelled'):
+            self.controller.run(ra_degrees=1, dec_degrees=1, cancel=cancel)
+        self.assertEqual([x[0] for x in self.plant.commands if x[0] != 'stop'], ['west'])
+        self.assertFalse(any(self.plant.velocity))
+
+    def test_slow_read_and_old_sample_do_not_fault(self):
+        c = self.controller
+        original = self.plant.joint_sample
+        def slow():
+            self.clock.sleep(1)
+            return original()
+        with patch.object(self.plant, 'joint_sample', slow): state = c.read()
+        self.clock.sleep(1)
+        c._step((1,1), state)
+        self.assertTrue(all(self.plant.velocity))
 
     def test_second_axis_dispatch_failure_globally_stops(self):
         original = self.plant.jog
@@ -191,14 +198,11 @@ class ControlTests(unittest.TestCase):
                 self.controller.run(ra_degrees=0, dec_degrees=1)
         self.assertTrue(all(c == ("stop",) for c in self.plant.commands))
 
-    def test_cancel_and_stale_callback_stop(self):
+    def test_cancel_callback_stops(self):
         cancel = Event()
         with self.assertRaisesRegex(ControlError, "Cancelled"):
             self.controller.run(ra_degrees=0, dec_degrees=1, cancel=cancel,
                                 on_sample=lambda state: cancel.set())
-        with self.assertRaisesRegex(ControlError, "stale"):
-            self.controller.run(ra_degrees=0, dec_degrees=1,
-                                on_sample=lambda state: self.clock.sleep(1))
         self.assertFalse(any(self.plant.velocity))
 
     def test_wrong_direction_and_frozen_feedback(self):
@@ -207,7 +211,7 @@ class ControlTests(unittest.TestCase):
             self.controller.run(ra_degrees=0, dec_degrees=1)
         self.assertFalse(any(self.plant.velocity))
         self.plant.polarity, self.plant.frozen = 1, True
-        with self.assertRaisesRegex(ControlError, "No measurable progress"):
+        with self.assertRaisesRegex(ControlError, "timed out"):
             self.controller.run(ra_degrees=0, dec_degrees=1)
         self.assertFalse(any(self.plant.velocity))
 
@@ -221,15 +225,10 @@ class ControlTests(unittest.TestCase):
             self.controller.run(ra_degrees=0, dec_degrees=5, on_sample=fail)
         self.assertFalse(any(self.plant.velocity))
 
-    def test_large_position_allowed_but_discontinuity_rejected(self):
-        self.plant.q[1] = 45
-        self.assertAlmostEqual(self.controller.read().angles[1], 45)
-        self.plant.q = [0, 0]
-        def jump(state):
-            self.plant.q[0] = 2
-        with self.assertRaisesRegex(ControlError, "displacement"):
-            self.controller.run(ra_degrees=0, dec_degrees=1, on_sample=jump)
-        self.assertFalse(any(self.plant.velocity))
+    def test_position_changes_are_not_rejected_by_a_displacement_threshold(self):
+        for value in (45, 0, 2):
+            self.plant.q[1] = value
+            self.assertAlmostEqual(self.controller.read().angles[1], value)
 
     def test_settings_validation(self):
         self.assertEqual(Settings().deadband, .01)
@@ -256,10 +255,28 @@ class ControlTests(unittest.TestCase):
                 self.assertEqual(c._action[axis], 0)
                 after = c.read()
                 self.assertGreater(abs(after.angles[axis]-before.angles[axis]), c.settings.deadband)
-                # Once the transition interval is consumed, idle checks tighten again.
-                plant.q[axis] += .02
-                with self.assertRaisesRegex(ControlError, 'interval_motion=False'):
-                    c.read()
+
+    def test_cancelled_restart_allows_motion_without_a_grace_timer(self):
+        c = self.controller
+        c.settings = replace(c.settings, max_speed=3)
+        c.read()
+        c._drive((0, 2))
+        self.clock.sleep(.1)
+        c.read()
+        # Firmware keeps moving after the stop write; target replacement cancels restart.
+        with patch.object(self.plant, 'stop'):
+            permits = iter((True, True, False))
+            self.assertFalse(c._drive((0, 1.9), lambda: next(permits)))
+        self.assertEqual(c._action[1], 0)
+        for _ in range(20):
+            self.clock.sleep(.1)
+            c.read()  # No post-stop timer or displacement threshold.
+
+    def test_large_forward_feedback_change_is_accepted_during_motion(self):
+        c = self.controller
+        c.read(); c._drive((0, .7))
+        self.plant.q[1] += 1
+        self.assertGreater(c.read().angles[1], 1)
 
     def test_start_stop_between_samples_and_global_stop_preserve_interval(self):
         for global_stop in (False, True):
@@ -274,19 +291,6 @@ class ControlTests(unittest.TestCase):
                 state = c.read()
                 self.assertAlmostEqual(state.angles[0], .028)
                 self.assertAlmostEqual(state.angles[1], -.028)
-                self.assertEqual(c._interval_motion, [False, False])
-
-    def test_interval_allowance_is_bounded_and_rejected_sample_is_not_consumed(self):
-        c = self.controller
-        c.read()
-        c._drive((.1, 0))
-        self.clock.sleep(.1)
-        c._drive((0, 0))
-        self.plant.q[0] += 1
-        with self.assertRaisesRegex(ControlError, 'axis=0.*measured=.*bound=.*interval_motion=True'):
-            c.read()
-        self.assertTrue(c._interval_motion[0])
-        self.assertEqual(c._previous.angles, (0, 0))
 
     def test_serial_velocity_and_combined_read(self):
         with simulated([(b":Rv23.93#", b""), (b":Mn#", b""),

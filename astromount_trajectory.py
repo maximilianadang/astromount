@@ -7,13 +7,16 @@ from time import monotonic, sleep
 from astromount_control import ControlError, Worker, require_status
 
 
-def sweep(control, frame, waypoints, *, delta=False, log=None, cancel=None, target_at=None):
+def sweep(control, frame, waypoints, *, delta=False, log=None, cancel=None, target_at=None,
+          stop_at_end=False):
     """Stream time-interpolated az/el; cumulative deltas, no waypoint stops.
 
     Durations schedule targets, not guaranteed arrival. The caller owns Mount;
     Worker owns serial I/O during streaming and stops on every exit.
-    target_at(elapsed_s, origin) optionally supplies live absolute targets.
-    Its final target is held throughout the usual settling window.
+    target_at(elapsed_s, origin) optionally supplies live absolute targets
+    or returns None to hold the mount stationary for that tick.
+    With stop_at_end, the worker stops at the end of the schedule.
+    Otherwise the final target is held throughout the usual settling window.
     """
     if target_at is not None and delta:
         raise ValueError('Live sweep targets require absolute pointing')
@@ -30,7 +33,7 @@ def sweep(control, frame, waypoints, *, delta=False, log=None, cancel=None, targ
         target = start
         if target_at is None:
             if delta: az, el = start[0] + az, start[1] + el
-            # Normalize equivalent azimuths onto the front-facing IK branch.
+            # Normalize equivalent azimuths through the canonical IK solution.
             target = frame.forward(*frame.inverse(az, el))
         elapsed += duration
         segments.append((elapsed, start, target, duration))
@@ -38,19 +41,27 @@ def sweep(control, frame, waypoints, *, delta=False, log=None, cancel=None, targ
     if not segments: raise ValueError('Sweep requires at least one waypoint')
     control.settings = replace(settings, max_speed=settings.speed_limit, timeout=elapsed + settings.timeout)
     try:
-        with Worker(control) as worker:
-            worker.arm_pointing(frame, azimuth=origin[0], elevation=origin[1])
-            began, index, final_sent = monotonic(), 0, False
+        began = monotonic() if stop_at_end else None
+        cutoff = began + elapsed if stop_at_end else math.inf
+        with Worker(control, stop_at=cutoff) as worker:
+            if target_at is None:
+                worker.arm_pointing(frame, azimuth=origin[0], elevation=origin[1])
+            else:
+                worker.arm_hold()
+            if began is None: began = monotonic()
+            index, final_sent = 0, False
             if log: log('plan', began_monotonic_s=began, segments=segments, settings=asdict(control.settings),
-                        heartbeat=worker.heartbeat, live_targets=target_at is not None)
+                        heartbeat=worker.heartbeat, live_targets=target_at is not None, stop_at_end=stop_at_end)
             while True:
                 if cancel is not None and cancel.is_set(): raise InterruptedError('Sweep canceled')
-                now, snapshot = monotonic(), worker.snapshot
+                snapshot = worker.snapshot
+                now = monotonic()
+                if snapshot.fault: raise ControlError(snapshot.fault)
+                if now >= cutoff: return snapshot.state or current
+                if not snapshot.armed: raise ControlError(f'Worker is {snapshot.mode.value}')
                 if log:
                     log('feedback', snapshot=asdict(snapshot),
                         measured_azel=snapshot.state.pointing(frame) if snapshot.state else None)
-                if snapshot.fault or not snapshot.armed:
-                    raise ControlError(snapshot.fault or f'Worker is {snapshot.mode.value}')
                 age = now - began
                 if final_sent and snapshot.arrived: return snapshot.state
                 if age >= elapsed + settings.timeout: raise ControlError('Sweep arrival timed out')
@@ -58,13 +69,18 @@ def sweep(control, frame, waypoints, *, delta=False, log=None, cancel=None, targ
                 end, start, target, duration = segments[index]
                 if target_at is None:
                     fraction = min(1., max(0., (age - end + duration) / duration))
-                    az, el = (a + fraction*(b-a) for a, b in zip(start, target))
+                    command = tuple(a + fraction*(b-a) for a, b in zip(start, target))
                 elif not final_sent:
-                    az, el = target_at(min(age, elapsed), origin)
-                sequence = worker.set_pointing(frame, azimuth=az, elevation=el, issued_at=now)
-                if log: log('target', issued_at=now, sequence=sequence, segment=index, commanded_azel=(az, el))
+                    command = target_at(min(age, elapsed), origin)
+                if command is None:
+                    sequence = worker.hold(issued_at=now)
+                else:
+                    az, el = command
+                    sequence = worker.set_pointing(frame, azimuth=az, elevation=el, issued_at=now)
+                if sequence is None: continue
+                if log: log('target', issued_at=now, sequence=sequence, segment=index, commanded_azel=command)
                 final_sent = age >= elapsed
-                (cancel.wait if cancel is not None else sleep)(max(0, settings.period - (monotonic() - now)))
+                (cancel.wait if cancel is not None else sleep)(max(0, min(now + settings.period, cutoff) - monotonic()))
     finally:
         control.settings = settings
 

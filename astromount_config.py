@@ -4,7 +4,8 @@ from pathlib import Path
 from astromount_kinematics import Pointing
 
 ROOT = Path(__file__).resolve().parent
-_config = json.loads((ROOT / 'config.json').read_text())
+CONFIG_PATH = ROOT / 'config.json'
+_config = json.loads(CONFIG_PATH.read_text())
 if any(not isinstance(_config[key], str) or not _config[key].strip() for key in ('port', 'baseline', 'polarity')):
     raise ValueError('Config port, baseline, and polarity must be nonempty strings')
 PORT = _config['port']

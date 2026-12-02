@@ -1,4 +1,4 @@
-"""Save the current physical zero pose as a new baseline; never commands motion.
+"""Save the stationary pose and select it as the shared outlet zero.
 
 First restore the agreed pose: telescope forward, upper motor axis vertical,
 fixed manual adjustments unchanged. This captures coordinates, not physical
@@ -8,11 +8,13 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from shutil import copymode
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 from astromount import Mount
 from astromount_control import Reference, require_status
-from astromount_config import PORT
+from astromount_config import CONFIG_PATH, PORT
 
 
 def capture(mount):
@@ -39,6 +41,19 @@ def capture(mount):
     return data
 
 
+def activate_baseline(path):
+    config_path = CONFIG_PATH.resolve()
+    config = json.loads(config_path.read_text())
+    baseline = path.resolve()
+    root = CONFIG_PATH.parent.resolve()
+    config['baseline'] = str(baseline.relative_to(root) if baseline.is_relative_to(root) else baseline)
+    with TemporaryDirectory(dir=config_path.parent) as staging:
+        temporary = Path(staging) / config_path.name
+        temporary.write_text(json.dumps(config, indent=2) + '\n')
+        copymode(config_path, temporary)
+        temporary.replace(config_path)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='New baseline JSON file (must not already exist)')
@@ -52,8 +67,9 @@ def main(argv=None):
         data['port'] = args.port
         with args.output.open('x') as file:
             file.write(json.dumps(data, indent=2) + '\n')
-        print(f'Saved {args.output.resolve()}. No motion or firmware coordinate changes sent.')
-        print('Select this file with point.py --baseline PATH; the old default is unchanged.')
+        print(f'Saved {args.output.resolve()}')
+        activate_baseline(args.output)
+        print(f'Active zero: {args.output.resolve()}')
         return 0
     except KeyboardInterrupt:
         return 130

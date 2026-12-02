@@ -29,15 +29,15 @@ class TrajectoryTests(TestCase):
         worker = Worker(Mock())
         with patch.object(worker, '_publish') as publish:
             worker.arm_pointing(self.frame, azimuth=5, elevation=0, issued_at=10)
-            lower, upper, stamp, arm = publish.call_args.args
+            (lower, upper), stamp, arm = publish.call_args.args
             self.assertAlmostEqual(lower, 0)
             self.assertAlmostEqual(upper, -5)
             self.assertEqual((stamp, arm), (10, True))
             worker.set_pointing(self.frame, azimuth=0, elevation=5, issued_at=11)
-            self.assertEqual(publish.call_args.args, (5, 0, 11, False))
+            self.assertEqual(publish.call_args.args, ((5, 0), 11, False))
             publish.reset_mock()
             with self.assertRaises(ValueError):
-                worker.set_pointing(self.frame, azimuth=180, elevation=0)
+                worker.set_pointing(self.frame, azimuth=0, elevation=91)
             publish.assert_not_called()
 
     def test_trace_skips_delays_refreshes_and_returns_to_zero(self):

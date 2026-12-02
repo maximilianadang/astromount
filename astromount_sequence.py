@@ -34,7 +34,7 @@ def add_arguments(parser, *, sequence=True, path_required=True, defaults=None, d
 
 
 MOTION_FIELDS = ('kp', 'max_speed', 'speed_limit', 'deadband',
-                 'period', 'max_sample_age', 'timeout', 'progress_timeout', 'settle_samples')
+                 'period', 'timeout', 'settle_samples')
 
 
 def controller_values(args):

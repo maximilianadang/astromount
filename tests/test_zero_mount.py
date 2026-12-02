@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout, redirect_stderr
 from io import StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -37,17 +38,37 @@ class ZeroMountTests(TestCase):
 
     def test_capture_load_roundtrip_and_no_overwrite(self):
         with TemporaryDirectory() as directory, patch('zero_mount.Mount') as cls, \
-             patch('zero_mount.sleep'), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+             patch('zero_mount.activate_baseline') as activate, patch('zero_mount.sleep'), \
+             redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             cls.return_value.__enter__.return_value = self.mount()
             path = Path(directory)/'baseline.json'
             self.assertEqual(zero_mount.main([str(path)]), 0)
             self.assertEqual(Reference.from_baseline(path).angles, (-90, 90))
             original = path.read_bytes()
+            activate.assert_called_once_with(path)
             cls.reset_mock()
             with self.assertRaises(SystemExit):
                 zero_mount.main([str(path)])
             cls.assert_not_called()
             self.assertEqual(original, path.read_bytes())
+
+    def test_activate_selects_only_a_successfully_captured_baseline(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.json'
+            original = {'baseline': 'old.json', 'port': 'test', 'pitch_sign': 1}
+            config.write_text(json.dumps(original))
+            new_baseline = root / 'baseline-new.json'
+            with patch('zero_mount.CONFIG_PATH', config), patch('zero_mount.Mount') as cls, \
+                 patch('zero_mount.sleep'), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                cls.return_value.__enter__.return_value = self.mount('NG')
+                with self.assertRaises(SystemExit):
+                    zero_mount.main([str(new_baseline)])
+                self.assertEqual(json.loads(config.read_text()), original)
+                cls.return_value.__enter__.return_value = self.mount()
+                self.assertEqual(zero_mount.main([str(new_baseline)]), 0)
+            self.assertEqual(json.loads(config.read_text()), original | {'baseline': new_baseline.name})
+            self.assertEqual(Reference.from_baseline(new_baseline).angles, (-90, 90))
 
     def test_unsafe_status_motion_and_malformed_samples(self):
         with patch('zero_mount.sleep'):
@@ -64,9 +85,11 @@ class ZeroMountTests(TestCase):
                 zero_mount.capture(self.mount())
 
     def test_failed_capture_leaves_no_file(self):
-        with TemporaryDirectory() as directory, patch('zero_mount.Mount') as cls, redirect_stderr(StringIO()):
+        with TemporaryDirectory() as directory, patch('zero_mount.Mount') as cls, \
+             patch('zero_mount.activate_baseline') as activate, redirect_stderr(StringIO()):
             cls.return_value.__enter__.return_value = self.mount('NG')
             path = Path(directory)/'baseline.json'
             with self.assertRaises(SystemExit):
                 zero_mount.main([str(path)])
             self.assertFalse(path.exists())
+            activate.assert_not_called()
