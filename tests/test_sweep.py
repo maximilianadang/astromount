@@ -11,7 +11,7 @@ from astromount_trajectory import sweep
 
 
 class SweepTests(TestCase):
-    def run_sweep(self, points, *, delta=False, delay=0, fault=None, arrive=True):
+    def run_sweep(self, points, *, delta=False, delay=0, fault=None, arrive=True, stop_at_end=False):
         clock, targets = [0.], []
         state = State(*FRAME.inverse(0, 10), 0, 0, 'nNG')
         settings = Settings(timeout=.5)
@@ -23,25 +23,30 @@ class SweepTests(TestCase):
             targets.append((clock[0], azimuth, elevation))
             snapshot.state = State(*frame.inverse(azimuth, elevation), 0, clock[0], 'nNG')
             snapshot.arrived = False
+            return len(targets)
         def sleep(seconds):
-            clock[0] += max(seconds, .1) + (delay if len(targets) == 2 else 0)
+            clock[0] += seconds + (delay if len(targets) == 2 else 0)
             snapshot.arrived, snapshot.fault = arrive, fault
         worker.set_pointing.side_effect = publish
         with patch('astromount_trajectory.Worker') as factory, \
              patch('astromount_trajectory.monotonic', side_effect=lambda: clock[0]), \
              patch('astromount_trajectory.sleep', side_effect=sleep):
             factory.return_value.__enter__.return_value = worker
-            def create(controller):
+            def create(controller, *, stop_at):
+                expected = sum(p[2] for p in points) if stop_at_end else float("inf")
+                self.assertEqual(stop_at, expected)
                 self.assertEqual(controller.settings.max_speed, settings.speed_limit)
                 self.assertAlmostEqual(controller.settings.timeout, sum(p[2] for p in points) + settings.timeout)
                 return factory.return_value
             factory.side_effect = create
             try:
-                final = sweep(control, FRAME, points, delta=delta)
+                final = sweep(control, FRAME, points, delta=delta, stop_at_end=stop_at_end)
             finally:
                 self.assertIs(control.settings, settings)
                 factory.return_value.__exit__.assert_called_once()
         worker.arm_pointing.assert_called_once()
+        if stop_at_end:
+            self.assertAlmostEqual(clock[0], sum(p[2] for p in points))
         return targets, final
 
     def test_fixed_elevation_and_both_joint_targets(self):
@@ -65,6 +70,11 @@ class SweepTests(TestCase):
         self.assertAlmostEqual(after[1], 10*after[0])
         self.assertLess(len(targets), 15)
 
+    def test_stops_at_deadline_before_final_target_or_arrival(self):
+        targets, final = self.run_sweep([(10,10,.15), (20,10,.2)], arrive=False, stop_at_end=True)
+        self.assertAlmostEqual(targets[-1][0], .3)
+        self.assertLess(final.pointing(FRAME)[0], 20)
+
     def test_fault_and_final_timeout_stop_worker(self):
         with self.assertRaisesRegex(ControlError, 'Heartbeat expired'):
             self.run_sweep([(10,10,1)], fault='Heartbeat expired')
@@ -85,7 +95,7 @@ class SweepTests(TestCase):
         control = Mock(settings=Settings())
         control.read.return_value = State(0,0,0,0,'nNG')
         with patch('astromount_trajectory.Worker') as worker, self.assertRaises(ValueError):
-            sweep(control, FRAME, [(10,0,1), (180,0,1)])
+            sweep(control, FRAME, [(10,0,1), (0,91,1)])
         worker.assert_not_called()
 
     def test_cli_reuses_inputs_and_preserves_sequence_mode(self):

@@ -70,7 +70,7 @@ class CLITests(TestCase):
     def test_help_and_invalid_inputs_never_open_port(self):
         with patch('point.Mount') as mount, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             for args, code in [(['--help'], 0), (['0','0','--speed','4'], 1),
-                               (['180','0'], 1), (['nan','0'], 1), (['0','0','--timeout','-1'], 1)]:
+                               (['0','91'], 1), (['nan','0'], 1), (['0','0','--timeout','-1'], 1)]:
                 with self.assertRaises(SystemExit) as error:
                     point.main(args)
                 self.assertEqual(error.exception.code, code)
@@ -129,7 +129,7 @@ class CLITests(TestCase):
             mount.assert_not_called()
 
     def test_bad_live_target_or_state_never_runs(self):
-        for current, args in [(State(0,-85,0,1,'nNG'), ['10','0','--delta']),
+        for current, args in [(State(0,0,0,1,'nNG'), ['0','91','--delta']),
                               (State(0,0,0,1,'nG'), ['5','0','--delta']),
                               (State(0,0,0,1,'nNG'), ['5','0','--duration','1000000'])]:
             with self.subTest(args=args, current=current), patch('point.Mount'), patch('point.Controller') as factory, redirect_stderr(StringIO()):

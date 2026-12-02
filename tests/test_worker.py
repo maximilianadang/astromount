@@ -99,6 +99,32 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn('north', [c[0] for c in self.plant.commands])
         self.assertEqual(self.worker.snapshot.applied.sequence, seq)
 
+    def test_hold_stops_motion_without_disarming_and_accepts_a_new_target(self):
+        sequence = self.worker.arm_hold()
+        self.wait_for(lambda: self.worker.snapshot.applied is not None)
+        self.assertEqual(self.worker.snapshot.applied.sequence, sequence)
+        self.assertFalse(self.plant.commands)
+        self.worker.set_target(ra_degrees=1, dec_degrees=-1)
+        self.wait_for(lambda: all(self.plant.velocity))
+        self.worker.hold()
+        self.wait_for(lambda: not any(self.plant.velocity))
+        self.assertEqual(self.worker.snapshot.mode, Lifecycle.ARMED)
+        self.assertEqual([c[0] for c in self.plant.commands], ['west', 'south', 'stop', 'stop'])
+        self.worker.set_target(ra_degrees=-1, dec_degrees=0)
+        self.wait_for(lambda: self.plant.velocity[0] < 0)
+
+    def test_scheduled_stop_without_planner_updates(self):
+        self.worker.close()
+        self.worker = Worker(self.control, heartbeat=2, stop_at=monotonic() + .125).start()
+        self.addCleanup(self.worker.close)
+        self.worker.arm(ra_degrees=0, dec_degrees=1)
+        self.wait_for(lambda: any(self.plant.velocity))
+        self.wait_for(lambda: self.worker.snapshot.mode == Lifecycle.CLOSED)
+        self.assertFalse(any(self.plant.velocity))
+        self.assertIsNone(self.worker.snapshot.fault)
+        self.assertEqual(self.plant.commands[-1][0], 'stop')
+        self.assertIsNone(self.worker.set_target(ra_degrees=0, dec_degrees=1))
+
     def test_heartbeat_latches_and_requires_explicit_arm(self):
         self.worker.arm(ra_degrees=0, dec_degrees=1)
         self.wait_for(lambda: self.worker.snapshot.fault is not None)
@@ -152,9 +178,12 @@ class WorkerTests(unittest.TestCase):
         self.wait_for(lambda: any(self.plant.velocity))
         self.assertFalse(self.worker.snapshot.arrived)
 
-    def test_target_refresh_does_not_reset_progress_watchdog(self):
-        self.control.settings = replace(self.control.settings, progress_timeout=.05)
+    def test_target_refresh_does_not_reset_overall_timeout(self):
+        self.worker.close()
+        self.control.settings = replace(self.control.settings, timeout=.05)
         self.plant.frozen = True
+        self.worker = Worker(self.control, heartbeat=.15).start()
+        self.addCleanup(self.worker.close)
         self.worker.arm(ra_degrees=0, dec_degrees=1)
         end = monotonic()+.5
         while self.worker.snapshot.fault is None and monotonic() < end:
@@ -164,7 +193,7 @@ class WorkerTests(unittest.TestCase):
                 break
             sleep(.01)
         self.wait_for(lambda: self.worker.snapshot.fault is not None)
-        self.assertIn('progress', self.worker.snapshot.fault)
+        self.assertIn('timed out', self.worker.snapshot.fault)
 
     def test_expired_target_cannot_be_revived_during_blocked_read(self):
         self.wait_for(lambda: self.worker.snapshot.state is not None)
@@ -321,9 +350,9 @@ class WorkerTests(unittest.TestCase):
         self.assertIn('stationary', self.worker.snapshot.fault)
         self.assertFalse(any(self.plant.velocity))
 
-    def test_reversals_do_not_reset_progress_timeout(self):
+    def test_reversals_do_not_reset_overall_timeout(self):
         self.worker.close()
-        self.control.settings = replace(self.control.settings, progress_timeout=.08)
+        self.control.settings = replace(self.control.settings, timeout=.08)
         self.plant.frozen = True
         self.worker = Worker(self.control, heartbeat=.15).start()
         self.addCleanup(self.worker.close)
@@ -337,7 +366,7 @@ class WorkerTests(unittest.TestCase):
                 break
             sleep(.015)
         self.wait_for(lambda: self.worker.snapshot.mode == Lifecycle.FAULT)
-        self.assertIn('progress', self.worker.snapshot.fault)
+        self.assertIn('timed out', self.worker.snapshot.fault)
 
     def test_unchanged_heartbeat_preserves_arrival(self):
         self.worker.arm(ra_degrees=0, dec_degrees=0)
@@ -356,7 +385,7 @@ class WorkerTests(unittest.TestCase):
         first = next(t for t in self.plant.reads if t > released)
         self.assertGreaterEqual(first - released, self.control.settings.period * .9)
 
-    def test_stale_state_at_dispatch_faults_without_jogging(self):
+    def test_delayed_state_dispatch_allowed_with_live_heartbeat(self):
         self.worker.close()
         self.worker = Worker(self.control, heartbeat=.5).start()
         self.addCleanup(self.worker.close)
@@ -365,9 +394,8 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(entered.wait(.5))
         sleep(.26)
         release.set()
-        self.wait_for(lambda: self.worker.snapshot.mode == Lifecycle.FAULT)
-        self.assertIn('stale', self.worker.snapshot.fault)
-        self.assertTrue(all(c[0] == 'stop' for c in self.plant.commands))
+        self.wait_for(lambda: any(self.plant.velocity))
+        self.assertIsNone(self.worker.snapshot.fault)
 
     def test_close_reports_stop_failure_without_hiding_closed_state(self):
         self.worker.close()

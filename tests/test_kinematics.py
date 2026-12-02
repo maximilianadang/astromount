@@ -55,8 +55,21 @@ class KinematicsTests(unittest.TestCase):
         for q in ((0,float('nan')), (float('inf'),0)):
             with self.assertRaises(ValueError):
                 frame.forward(*q)
-        for target in ((180,0), (0,90), (0,91), (float('inf'),0)):
+        for target in ((0,91), (float('inf'),0)):
             with self.assertRaises(ValueError):
                 frame.inverse(*target)
         for a,b in zip(frame.inverse(355,0), frame.inverse(-5,0)):
             self.assertAlmostEqual(a,b)
+
+    def test_full_sphere_pointing_roundtrip(self):
+        for ps in (-1, 1):
+            for ys in (-1, 1):
+                frame = Pointing(ps, ys)
+                for az in range(-180, 181, 15):
+                    for el in range(-90, 91, 15):
+                        a, e = math.radians(az), math.radians(el)
+                        expected = (math.cos(e)*math.cos(a), math.cos(e)*math.sin(a), -math.sin(e))
+                        actual = frame.direction(*frame.inverse(az, el))
+                        for x, y in zip(actual, expected): self.assertAlmostEqual(x, y, places=10)
+                self.assertEqual(frame.inverse(90, 0)[0], 0)
+                self.assertEqual(frame.inverse(-90, 0)[0], 0)

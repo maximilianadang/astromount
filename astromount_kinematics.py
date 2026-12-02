@@ -32,7 +32,8 @@ class Pointing:
 
     Signs map increasing measured joint offsets to nose-up pitch / rightward yaw.
     They must be explicit: command polarity alone does not establish FRD polarity.
-    IK selects the front-facing branch; FK accepts any finite joint angles.
+    IK covers all pointing directions using signed pitch in [-180, 180] and
+    yaw in [-90, 90]. It does not choose a branch nearest the current joints.
     """
 
     pitch_sign: int
@@ -59,12 +60,15 @@ class Pointing:
         return math.degrees(math.atan2(y, x)), math.degrees(math.atan2(-z, math.hypot(x, y)))
 
     def inverse(self, azimuth: float, elevation: float) -> tuple[float, float]:
-        """Return (lower, upper) on the configured local branch; reject unreachable targets."""
+        """Return a canonical joint solution, not a shortest-motion prescription.
+
+        At exactly sideways pointing the lower angle is unobservable; choose zero.
+        Branch boundaries can produce discontinuous joint targets.
+        """
         if not math.isfinite(azimuth) or not math.isfinite(elevation) or not -90 <= elevation <= 90:
             raise ValueError("Require finite azimuth and elevation in [-90, 90]")
         a, e = math.radians(azimuth % 360), math.radians(elevation)
         x, y, z = math.cos(e)*math.cos(a), math.cos(e)*math.sin(a), -math.sin(e)
-        if x <= 1e-12:
-            raise ValueError("Target is outside the front-facing joint workspace")
-        p, yaw = math.atan2(-z, x), math.atan2(y, math.hypot(x, z))
+        radius = math.hypot(x, z)
+        p, yaw = math.atan2(-z, x) if radius > 1e-12 else 0., math.atan2(y, radius)
         return self._joints(self.pitch_sign * math.degrees(p), self.yaw_sign * math.degrees(yaw))

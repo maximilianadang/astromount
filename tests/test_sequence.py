@@ -16,7 +16,7 @@ class SequenceTests(TestCase):
 
     def test_invalid_file_never_opens_mount(self):
         for text in ('', 'az,el,duration\n', 'az,el\n1,2\n',
-                     'az,el,duration\n0,0,1\n180,0,1\n',
+                     'az,el,duration\n0,0,1\n0,91,1\n',
                      'az,el,duration\nnan,0,1\n', 'az,el,duration\n0,0,0\n',
                      'az,el,duration\n0,0,inf\n', 'az,el,duration\n0,0\n'):
             with self.subTest(text=text), patch('point.Mount') as mount, redirect_stderr(StringIO()):
@@ -84,6 +84,6 @@ class SequenceTests(TestCase):
     def test_delta_ik_branch_checked_before_motion(self):
         with patch('point.Mount') as mount, patch.object(Controller, 'read', return_value=State(0,-20,0,1,'nNG')), \
              patch.object(Controller, '_step') as step, redirect_stderr(StringIO()):
-            with self.assertRaises(SystemExit): self.invoke('az,el,duration\n100,0,10\n', '--delta')
+            with self.assertRaises(SystemExit): self.invoke('az,el,duration\n0,91,10\n', '--delta')
             step.assert_not_called()
             mount.return_value.__enter__.return_value.jog.assert_not_called()
